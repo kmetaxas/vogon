@@ -10,11 +10,33 @@ class OpenAICompatibleClient:
     """Adapter for OpenAI-compatible endpoints (Ollama Cloud, OpenAI, vLLM)."""
 
     def __init__(
-        self, base_url: str, api_key: str, model: str, timeout: float | None = None, **defaults
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout: float | None = None,
+        http_client: Any = None,
+        token_provider: Any = None,
+        **defaults,
     ):
-        self._client = AsyncOpenAI(base_url=base_url, api_key=api_key or "ollama", timeout=timeout)
+        self._token_provider = token_provider
+        kwargs: dict[str, Any] = {
+            "base_url": base_url,
+            "api_key": token_provider if token_provider is not None else (api_key or "ollama"),
+        }
+        if http_client is not None:
+            kwargs["http_client"] = http_client
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        self._client = AsyncOpenAI(**kwargs)
         self.model = model
         self.defaults = defaults
+
+    async def close(self) -> None:
+        """Release the HTTP client and any credential transport."""
+        if self._token_provider is not None and hasattr(self._token_provider, "close"):
+            await self._token_provider.close()
+        await self._client.close()
 
     def _to_openai(self, messages: list[LLMMessage]) -> list[dict]:
         out = []

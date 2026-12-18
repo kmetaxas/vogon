@@ -346,3 +346,225 @@ class LLMResponseTests(TestCase):
         self.assertEqual(resp.input_tokens, 10)
         self.assertEqual(resp.output_tokens, 5)
         self.assertEqual(resp.model, "gpt-4o")
+
+
+class LLMEntraAuthTests(TestCase):
+    def test_auth_type_defaults_to_api_key(self):
+        org = Organization.objects.create(name="EntraDefault", slug="entra-default")
+        provider = LLMProvider.objects.create(
+            organization=org,
+            name="Defaults",
+            provider_type=LLMProvider.ProviderType.OPENAI_COMPAT,
+            model="m",
+        )
+        self.assertEqual(provider.auth_type, LLMProvider.AuthType.API_KEY)
+
+    def test_client_secret_is_encrypted_at_rest(self):
+        org = Organization.objects.create(name="EntraEnc", slug="entra-enc")
+        provider = LLMProvider.objects.create(
+            organization=org,
+            name="Enc",
+            provider_type=LLMProvider.ProviderType.OPENAI_COMPAT,
+            model="m",
+        )
+        provider.client_secret = "my-client-secret"
+        provider.save()
+
+        provider.refresh_from_db()
+        self.assertNotEqual(provider._client_secret_encrypted, "my-client-secret")
+        self.assertTrue(provider._client_secret_encrypted.startswith("gAAAA"))
+        self.assertEqual(provider.client_secret, "my-client-secret")
+
+
+class LLMEntraConfigValidationTests(TestCase):
+    def test_validate_entra_config_accepts_valid(self):
+        from services.llm.entra import validate_entra_config
+
+        config = validate_entra_config(
+            {"tenant_id": "t", "client_id": "c", "scopes": ["api://x/.default"]}
+        )
+        self.assertEqual(config["tenant_id"], "t")
+        self.assertEqual(config["client_id"], "c")
+        self.assertEqual(config["scopes"], ["api://x/.default"])
+        self.assertNotIn("authority", config)
+
+    def test_validate_entra_config_rejects_missing_scopes(self):
+        from services.llm.entra import validate_entra_config
+
+        with self.assertRaises(ValueError):
+            validate_entra_config({"tenant_id": "t", "client_id": "c"})
+
+    def test_validate_entra_config_rejects_empty_scopes(self):
+        from services.llm.entra import validate_entra_config
+
+        with self.assertRaises(ValueError):
+            validate_entra_config({"tenant_id": "t", "client_id": "c", "scopes": []})
+
+    def test_validate_entra_config_rejects_unknown_keys(self):
+        from services.llm.entra import validate_entra_config
+
+        with self.assertRaises(ValueError):
+            validate_entra_config(
+                {"tenant_id": "t", "client_id": "c", "scopes": ["s"], "bogus": True}
+            )
+
+    def test_build_ssl_context_uses_system_and_adds_extra_ca(self):
+        import datetime
+        import ssl
+        import tempfile
+        from pathlib import Path
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+
+        from services.llm.entra import build_ssl_context
+
+        # Generate a real self-signed CA certificate so load_verify_locations
+        # accepts it, proving the context loads a supplementary CA bundle.
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-ca")])
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(issuer)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.datetime.now(datetime.UTC))
+            .not_valid_after(datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .sign(key, hashes.SHA256())
+        )
+        pem = cert.public_bytes(serialization.Encoding.PEM)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ca_file = Path(tmp) / "ca.pem"
+            ca_file.write_bytes(pem)
+            ctx = build_ssl_context(str(ca_file))
+        self.assertIsInstance(ctx, ssl.SSLContext)
+
+
+class LLMEntraRegistryTests(TestCase):
+    @patch("services.llm.registry.OpenAICompatibleClient")
+    def test_get_llm_client_entra_passes_token_provider_and_http_client(self, mock_client):
+        from services.llm.registry import get_llm_client
+
+        org = Organization.objects.create(name="EntraReg", slug="entra-reg")
+        provider = LLMProvider.objects.create(
+            organization=org,
+            name="Entra Gateway",
+            provider_type=LLMProvider.ProviderType.OPENAI_COMPAT,
+            base_url="https://gateway.example/eu/openai/v1",
+            model="gpt-4",
+            auth_type=LLMProvider.AuthType.ENTRA_CLIENT_SECRET,
+            auth_config={
+                "tenant_id": "tenant-123",
+                "client_id": "client-456",
+                "scopes": ["api://app/.default"],
+            },
+            is_default=True,
+        )
+        provider.client_secret = "s3cr3t"
+        provider.save(update_fields=["_client_secret_encrypted"])
+
+        client = get_llm_client(organization_id=str(org.id))
+
+        call_kwargs = mock_client.call_args.kwargs
+        self.assertEqual(call_kwargs["base_url"], "https://gateway.example/eu/openai/v1")
+        self.assertIsNotNone(call_kwargs["token_provider"])
+        self.assertIsNotNone(call_kwargs["http_client"])
+        self.assertIs(client, mock_client.return_value)
+
+    @patch("services.llm.registry.OpenAICompatibleClient")
+    def test_get_llm_client_api_key_provider_has_no_http_client(self, mock_client):
+        from services.llm.registry import get_llm_client
+
+        org = Organization.objects.create(name="ApiKeyReg", slug="apikey-reg")
+        LLMProvider.objects.create(
+            organization=org,
+            name="ApiKey",
+            provider_type=LLMProvider.ProviderType.OPENAI_COMPAT,
+            base_url="https://api.example/v1",
+            model="gpt-4",
+            is_default=True,
+        )
+
+        get_llm_client(organization_id=str(org.id))
+
+        call_kwargs = mock_client.call_args.kwargs
+        self.assertIsNone(call_kwargs["http_client"])
+        self.assertIsNone(call_kwargs["token_provider"])
+
+
+class LLMEntraSerializerTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username="entra_ser", password="pass")
+        self.organization = Organization.objects.create(name="Entra Ser", slug="entra-ser")
+        OrganizationMembership.objects.create(
+            user=self.user,
+            organization=self.organization,
+            role=OrganizationMembership.Role.OWNER,
+        )
+        self.client.force_login(self.user)
+
+    def test_entra_create_requires_client_secret(self):
+        response = self.client.post(
+            "/api/llm-providers/",
+            {
+                "organization": str(self.organization.id),
+                "name": "Entra No Secret",
+                "provider_type": "openai_compat",
+                "base_url": "https://gateway.example/global/openai/v1",
+                "model": "gpt-4",
+                "auth_type": "entra_client_secret",
+                "auth_config": {
+                    "tenant_id": "tenant-123",
+                    "client_id": "client-456",
+                    "scopes": ["api://app/.default"],
+                },
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("client_secret", response.json())
+
+    def test_entra_create_requires_scopes(self):
+        response = self.client.post(
+            "/api/llm-providers/",
+            {
+                "organization": str(self.organization.id),
+                "name": "Entra No Scopes",
+                "provider_type": "openai_compat",
+                "base_url": "https://gateway.example/global/openai/v1",
+                "model": "gpt-4",
+                "auth_type": "entra_client_secret",
+                "client_secret": "s3cr3t",
+                "auth_config": {"tenant_id": "tenant-123", "client_id": "client-456"},
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("auth_config", response.json())
+
+    def test_client_secret_is_write_only(self):
+        provider = LLMProvider.objects.create(
+            organization=self.organization,
+            name="Entra WriteOnly",
+            provider_type=LLMProvider.ProviderType.OPENAI_COMPAT,
+            base_url="https://gateway.example/global/openai/v1",
+            model="gpt-4",
+            auth_type=LLMProvider.AuthType.ENTRA_CLIENT_SECRET,
+            auth_config={
+                "tenant_id": "tenant-123",
+                "client_id": "client-456",
+                "scopes": ["api://app/.default"],
+            },
+        )
+        provider.client_secret = "s3cr3t"
+        provider.save(update_fields=["_client_secret_encrypted"])
+
+        response = self.client.get(f"/api/llm-providers/{provider.id}/")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("client_secret", response.json())
+        self.assertEqual(response.json()["auth_type"], "entra_client_secret")

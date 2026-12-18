@@ -430,6 +430,20 @@ def _build_llm_context(thread_id: str, user_message: dict) -> dict:
     return {"messages": messages}
 
 
+async def _safe_close_client(client) -> None:
+    """Close an LLM client if it exposes a ``close`` coroutine, swallowing errors.
+
+    Clients may be test doubles without an awaitable ``close``; never let cleanup
+    failures mask the real result.
+    """
+    try:
+        close = getattr(client, "close", None)
+        if close is not None:
+            await close()
+    except Exception:
+        pass
+
+
 @activity.defn
 async def call_llm(
     thread_id: str | None = None,
@@ -599,6 +613,8 @@ async def call_llm(
             "cost": "0.00",
             "model": "",
         }
+    finally:
+        await _safe_close_client(client)
 
     # Resolve provider: explicit override → session provider → org default.
     cost = Decimal("0.00")
