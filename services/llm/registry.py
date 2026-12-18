@@ -22,18 +22,16 @@ def _jev_base_url(base_url: str) -> str:
 
 def get_llm_client(organization_id: str | None = None, provider_id: str | None = None) -> LLMClient:
     """Resolve provider: explicit provider_id → org default → org any → settings fallback."""
+    from apps.llm.models import LLMProvider
+
     provider = None
     if provider_id:
         try:
-            from apps.llm.models import LLMProvider
-
             provider = LLMProvider.objects.filter(id=provider_id, enabled=True).first()
         except Exception:
             provider = None
     if provider is None and organization_id:
         try:
-            from apps.llm.models import LLMProvider
-
             provider = (
                 LLMProvider.objects.filter(organization_id=organization_id, enabled=True)
                 .order_by("-is_default")
@@ -72,10 +70,34 @@ def get_llm_client(organization_id: str | None = None, provider_id: str | None =
             timeout=getattr(settings, "ADMISSION_LLM_TIMEOUT_SECONDS", 30),
         )
 
+    timeout = settings.LLM_HTTP_TIMEOUT_SECONDS
+    http_client = None
+    token_provider = None
+    api_key = provider.api_key or settings.LLM_API_KEY
+
+    if provider.auth_type == LLMProvider.AuthType.ENTRA_CLIENT_SECRET:
+        from services.llm.entra import (
+            build_entra_auth,
+            build_gateway_http_client,
+            build_ssl_context,
+            extra_ca_file,
+        )
+
+        ssl_context = build_ssl_context(extra_ca_file())
+        token_provider = build_entra_auth(
+            auth_config=provider.auth_config,
+            client_secret=provider.client_secret,
+            ssl_context=ssl_context,
+        )
+        http_client = build_gateway_http_client(ssl_context, timeout)
+        api_key = ""
+
     return OpenAICompatibleClient(
         base_url=base_url,
-        api_key=provider.api_key or settings.LLM_API_KEY,
+        api_key=api_key,
         model=provider.model,
-        timeout=settings.LLM_HTTP_TIMEOUT_SECONDS,
+        timeout=timeout,
+        http_client=http_client,
+        token_provider=token_provider,
         **provider.config,
     )

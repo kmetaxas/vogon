@@ -191,6 +191,11 @@ LLM_TOOL_TIMEOUT_SECONDS = int(os.environ.get("LLM_TOOL_TIMEOUT_SECONDS", "60"))
 MCP_TOOL_TIMEOUT_SECONDS = int(os.environ.get("MCP_TOOL_TIMEOUT_SECONDS", "60"))
 LLM_MAX_PARALLEL_TOOL_CALLS = int(os.environ.get("LLM_MAX_PARALLEL_TOOL_CALLS", "6"))
 LLM_HTTP_TIMEOUT_SECONDS = int(os.environ.get("LLM_HTTP_TIMEOUT_SECONDS", "590"))
+# Optional supplementary CA bundle for LLM gateway + Entra token endpoints,
+# loaded *alongside* the system trust store (never replacing it).
+LLM_EXTRA_CA_FILE = os.environ.get("LLM_EXTRA_CA_FILE", "")
+# Default Entra authority (token endpoint). Overridable per provider via auth_config.
+LLM_ENTRA_AUTHORITY = os.environ.get("LLM_ENTRA_AUTHORITY", "")
 # Feature gate: expose Prometheus tools directly to the LLM (via standard tools).
 # When False, Prometheus queries must go through Marvin capabilities.
 LLM_PROMETHEUS_TOOLS_ENABLED = os.environ.get("LLM_PROMETHEUS_TOOLS_ENABLED", "False").lower() in (

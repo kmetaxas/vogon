@@ -102,3 +102,71 @@ class JEVClientTests(TestCase):
         with patch.object(client._client, "aclose", new_callable=AsyncMock) as mock_close:
             await client.close()
             mock_close.assert_awaited_once()
+
+
+class OpenAICompatibleClientTests(TestCase):
+    async def test_token_provider_passed_as_api_key_and_closed(self):
+        from services.llm.openai_compat import OpenAICompatibleClient
+
+        token_provider = MagicMock()
+        token_provider.close = AsyncMock()
+
+        with patch("services.llm.openai_compat.AsyncOpenAI") as mock_ai:
+            client = OpenAICompatibleClient(
+                base_url="https://gw/v1",
+                api_key="",
+                model="m",
+                token_provider=token_provider,
+            )
+
+        # The token provider is used as the api_key (not the empty string).
+        self.assertIs(mock_ai.call_args.kwargs["api_key"], token_provider)
+
+        with patch.object(client._client, "close", new_callable=AsyncMock) as mock_client_close:
+            await client.close()
+            token_provider.close.assert_awaited_once()
+            mock_client_close.assert_awaited_once()
+
+    async def test_api_key_used_when_no_token_provider(self):
+        from services.llm.openai_compat import OpenAICompatibleClient
+
+        with patch("services.llm.openai_compat.AsyncOpenAI") as mock_ai:
+            OpenAICompatibleClient(base_url="https://gw/v1", api_key="sk-123", model="m")
+
+        self.assertEqual(mock_ai.call_args.kwargs["api_key"], "sk-123")
+
+
+class EntraClientSecretAuthTests(TestCase):
+    async def test_creates_credential_lazily_and_returns_token(self):
+        from services.llm.entra import EntraClientSecretAuth
+
+        auth = EntraClientSecretAuth(
+            tenant_id="t",
+            client_id="c",
+            client_secret="s",
+            scopes=["api://x/.default"],
+        )
+
+        # Not yet built.
+        self.assertIsNone(auth._credential)
+        self.assertIsNone(auth._token_provider)
+
+        with patch("azure.identity.aio.get_bearer_token_provider") as mock_btp:
+            mock_btp.return_value = AsyncMock(return_value="fake-token")
+            token = await auth()
+
+        self.assertEqual(token, "fake-token")
+        self.assertIsNotNone(auth._credential)
+        mock_btp.assert_called_once()
+
+    async def test_close_before_use_is_noop(self):
+        from services.llm.entra import EntraClientSecretAuth
+
+        auth = EntraClientSecretAuth(
+            tenant_id="t",
+            client_id="c",
+            client_secret="s",
+            scopes=["api://x/.default"],
+        )
+        # Should not raise even though no credential was ever built.
+        await auth.close()
